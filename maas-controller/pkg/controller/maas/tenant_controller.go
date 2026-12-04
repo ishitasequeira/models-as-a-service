@@ -30,9 +30,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -79,6 +81,8 @@ type TenantReconciler struct {
 	// MetadataCacheTTL is the TTL in seconds for Authorino metadata HTTP caching.
 	// Applies to apiKeyValidation and subscription-info metadata evaluators.
 	MetadataCacheTTL int64
+	// Recorder emits events on the MaasTenantConfig about its payload-processing EnvoyFilter.
+	Recorder record.EventRecorder
 }
 
 // Tenant platform pipeline — resources the TenantReconciler creates and manages on behalf of maas-api.
@@ -87,6 +91,7 @@ type TenantReconciler struct {
 // +kubebuilder:rbac:groups=maas.opendatahub.io,resources=maastenantconfigs/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;patch;delete
@@ -208,6 +213,47 @@ func (r *TenantReconciler) inTenantWorkNamespaces() predicate.Predicate {
 	})
 }
 
+// mapPluginsConfigMapToMaasTenantConfigs enqueues the tenant whose ipp response modes the
+// plugins ConfigMap decides, so adding or removing a response plugin re-renders the
+// payload-processing EnvoyFilter.
+func (r *TenantReconciler) mapPluginsConfigMapToMaasTenantConfigs(ctx context.Context, obj client.Object) []reconcile.Request {
+	cm, ok := obj.(*corev1.ConfigMap)
+	if !ok || cm.GetNamespace() != r.GatewayNamespace || !isIPPPluginsConfigMap(cm) {
+		return nil
+	}
+	if r.TenantNamespaceDiscoveryEnabled {
+		if tenantNs := cm.GetLabels()[tenantreconcile.LabelTenantNamespace]; tenantNs != "" {
+			return []reconcile.Request{{NamespacedName: types.NamespacedName{
+				Name:      maasv1alpha1.MaasTenantConfigInstanceName,
+				Namespace: tenantNs,
+			}}}
+		}
+	}
+	return r.enqueueDefaultTenant(ctx, obj)
+}
+
+// isIPPPluginsConfigMap matches a tenant's IPP plugins ConfigMap by name and by the IPP
+// config key.
+func isIPPPluginsConfigMap(obj client.Object) bool {
+	cm, ok := obj.(*corev1.ConfigMap)
+	return ok && tenantreconcile.IsPayloadProcessingPluginsConfigMapName(cm.GetName()) &&
+		tenantreconcile.HasIPPProcessingConfig(cm)
+}
+
+// ippPluginsConfigMapChanged passes events for IPP plugins ConfigMaps in the gateway
+// namespace. An update passes when either side is one, so removing the IPP config also
+// re-renders. ConfigMap edits do not bump metadata.generation, so no generation predicate
+// applies.
+func (r *TenantReconciler) ippPluginsConfigMapChanged() predicate.Predicate {
+	matches := func(o client.Object) bool { return o.GetNamespace() == r.GatewayNamespace && isIPPPluginsConfigMap(o) }
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return matches(e.Object) },
+		UpdateFunc:  func(e event.UpdateEvent) bool { return matches(e.ObjectOld) || matches(e.ObjectNew) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return matches(e.Object) },
+		GenericFunc: func(e event.GenericEvent) bool { return matches(e.Object) },
+	}
+}
+
 func authenticationClusterSingleton() predicate.Predicate {
 	return predicate.NewPredicateFuncs(func(o client.Object) bool {
 		return o.GetName() == openshiftAuthenticationClusterName
@@ -223,6 +269,9 @@ func configResourceDefault() predicate.Predicate {
 // SetupWithManager registers the MaasTenantConfig controller.
 func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	ctx := context.Background()
+	if r.Recorder == nil {
+		r.Recorder = mgr.GetEventRecorderFor("maas-tenant-controller")
+	}
 
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&maasv1alpha1.MaasTenantConfig{}).
@@ -249,6 +298,13 @@ func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			&corev1.Secret{},
 			handler.EnqueueRequestsFromMapFunc(r.enqueueDefaultTenant),
 			builder.WithPredicates(secretNamedMaaSDB(), r.inTenantWorkNamespaces()),
+		).
+		// The plugins ConfigMap decides the ipp response modes in the payload-processing
+		// EnvoyFilter. The IPP itself still loads it only on restart.
+		Watches(
+			&corev1.ConfigMap{},
+			handler.EnqueueRequestsFromMapFunc(r.mapPluginsConfigMapToMaasTenantConfigs),
+			builder.WithPredicates(r.ippPluginsConfigMapChanged()),
 		)
 
 	const authCRD = "authentications.config.openshift.io"
