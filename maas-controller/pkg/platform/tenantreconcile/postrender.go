@@ -358,10 +358,24 @@ func configurePayloadProcessingHPA(log logr.Logger, resources *[]unstructured.Un
 	hpaName := PayloadProcessingHPAName(tenantID)
 	deploymentName := PayloadProcessingDeploymentName(tenantID)
 
-	// Determine minReplicas: use the replica annotation as the floor, default 1.
-	minReplicas := int64(1)
+	// Default the floor to 2: outlier detection only ejects an endpoint while
+	// another keeps serving (Envoy skips an ejection that would exceed
+	// maxEjectionPercent), so an autoscaled tenant that does not set replicas
+	// would otherwise run a single endpoint where the policy does nothing. The
+	// pre-processor is fail-open and ejects its only endpoint by design, so it
+	// keeps a floor of 1.
+	minReplicas := int64(2)
 	if params.PayloadProcessingReplicas != nil {
 		minReplicas = int64(*params.PayloadProcessingReplicas)
+	}
+
+	// Raise the cap to the floor if a tenant enabled autoscaling with a lower
+	// maxReplicas, so the HPA is never rendered with minReplicas > maxReplicas.
+	maxReplicas := int64(params.PayloadProcessingMaxReplicas)
+	if maxReplicas < minReplicas {
+		log.Info("Raising autoscaling maxReplicas to the replica floor",
+			"requestedMaxReplicas", maxReplicas, "minReplicas", minReplicas)
+		maxReplicas = minReplicas
 	}
 
 	hpa := &unstructured.Unstructured{
@@ -379,7 +393,7 @@ func configurePayloadProcessingHPA(log logr.Logger, resources *[]unstructured.Un
 					"name":       deploymentName,
 				},
 				"minReplicas": minReplicas,
-				"maxReplicas": int64(params.PayloadProcessingMaxReplicas),
+				"maxReplicas": maxReplicas,
 				"metrics": []any{
 					map[string]any{
 						"type": "Resource",
@@ -439,7 +453,7 @@ func configurePayloadProcessingHPA(log logr.Logger, resources *[]unstructured.Un
 		"namespace", gatewayNamespace,
 		"scaleTarget", deploymentName,
 		"minReplicas", minReplicas,
-		"maxReplicas", params.PayloadProcessingMaxReplicas,
+		"maxReplicas", maxReplicas,
 		"targetCPU", params.PayloadProcessingTargetCPU,
 		"targetMemory", params.PayloadProcessingTargetMemory)
 	*resources = append(*resources, *hpa)
